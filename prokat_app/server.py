@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +20,8 @@ from .services import AuthService, RentalFacade, utc_now
 class AppState:
     def __init__(self, db_path: str | Path) -> None:
         initialize_database(db_path)
-        self.conn = connect(db_path)
+        self.conn = connect(db_path, check_same_thread=False)
+        self.lock = threading.RLock()
         self.auth = AuthService(self.conn)
         self.rentals = RentalFacade(self.conn)
 
@@ -43,48 +45,49 @@ class RequestHandler(BaseHTTPRequestHandler):
         return
 
     def _dispatch(self, method: str) -> None:
-        parsed = urlparse(self.path)
-        parts = [part for part in parsed.path.split("/") if part]
-        query = parse_qs(parsed.query)
-        try:
-            if parts == ["health"]:
-                self._send({"status": "ok", "time": utc_now()})
-                return
-            if parts == ["login"] and method == "POST":
-                body = self._body()
-                self._send(self.state.auth.login(body.get("username", ""), body.get("password", "")))
-                return
+        with self.state.lock:
+            parsed = urlparse(self.path)
+            parts = [part for part in parsed.path.split("/") if part]
+            query = parse_qs(parsed.query)
+            try:
+                if parts == ["health"]:
+                    self._send({"status": "ok", "time": utc_now()})
+                    return
+                if parts == ["login"] and method == "POST":
+                    body = self._body()
+                    self._send(self.state.auth.login(body.get("username", ""), body.get("password", "")))
+                    return
 
-            user = self.state.auth.require(self._bearer_token())
-            if len(parts) == 1 and parts[0] in TABLE_FIELDS:
-                self._collection(method, parts[0], query)
-                return
-            if len(parts) == 2 and parts[0] in TABLE_FIELDS and parts[1].isdigit():
-                self._item(method, parts[0], int(parts[1]), query)
-                return
-            if parts == ["rentals", "start"] and method == "POST":
-                self._send(self.state.rentals.start_rental(**self._body()), HTTPStatus.CREATED)
-                return
-            if len(parts) == 3 and parts[0] == "rentals" and parts[2] == "finish" and method == "POST":
-                body = self._body()
-                self._send(
-                    self.state.rentals.finish_rental(
-                        int(parts[1]),
-                        int(body["end_station_id"]),
-                        body.get("ends_at", utc_now()),
+                user = self.state.auth.require(self._bearer_token())
+                if len(parts) == 1 and parts[0] in TABLE_FIELDS:
+                    self._collection(method, parts[0], query)
+                    return
+                if len(parts) == 2 and parts[0] in TABLE_FIELDS and parts[1].isdigit():
+                    self._item(method, parts[0], int(parts[1]), query)
+                    return
+                if parts == ["rentals", "start"] and method == "POST":
+                    self._send(self.state.rentals.start_rental(**self._body()), HTTPStatus.CREATED)
+                    return
+                if len(parts) == 3 and parts[0] == "rentals" and parts[2] == "finish" and method == "POST":
+                    body = self._body()
+                    self._send(
+                        self.state.rentals.finish_rental(
+                            int(parts[1]),
+                            int(body["end_station_id"]),
+                            body.get("ends_at", utc_now()),
+                        )
                     )
-                )
-                return
-            if parts == ["fuel-expenses", "refuel"] and method == "POST":
-                self._send(self.state.rentals.refuel_transport(**self._body()), HTTPStatus.CREATED)
-                return
-            self._send({"error": "Route was not found", "user": user["username"]}, HTTPStatus.NOT_FOUND)
-        except PermissionError as exc:
-            self._send({"error": str(exc)}, HTTPStatus.UNAUTHORIZED)
-        except KeyError as exc:
-            self._send({"error": str(exc)}, HTTPStatus.NOT_FOUND)
-        except (ValueError, TypeError) as exc:
-            self._send({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                if parts == ["fuel-expenses", "refuel"] and method == "POST":
+                    self._send(self.state.rentals.refuel_transport(**self._body()), HTTPStatus.CREATED)
+                    return
+                self._send({"error": "Route was not found", "user": user["username"]}, HTTPStatus.NOT_FOUND)
+            except PermissionError as exc:
+                self._send({"error": str(exc)}, HTTPStatus.UNAUTHORIZED)
+            except KeyError as exc:
+                self._send({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except (ValueError, TypeError) as exc:
+                self._send({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
     def _collection(self, method: str, table: str, query: dict[str, list[str]]) -> None:
         if method == "GET":
@@ -185,4 +188,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
